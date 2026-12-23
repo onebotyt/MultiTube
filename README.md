@@ -2,6 +2,11 @@
 
 Lightweight Android multi-instance WebView player built with Kotlin, `androidx.webkit` Multi-Profile isolation, and an Android 14 `mediaPlayback` foreground service.
 
+## Download Latest APK
+- **Direct APK download (always latest):** [MultiTube-latest.apk](https://github.com/onebotyt/MultiTube/releases/latest/download/MultiTube-latest.apk)
+- **Latest Release page (notes & versioned APK):** [GitHub Releases — Latest](https://github.com/onebotyt/MultiTube/releases/latest)
+- **Auto-update feed (`version.json`):** [version.json](https://github.com/onebotyt/MultiTube/releases/latest/download/version.json)
+
 ## Features
 - Create unlimited isolated instances (`+ Add` / `Create 2`) with separate cookies & storage via `WebViewCompat.setProfile` (`MULTI_PROFILE`) when supported by Android System WebView.
 - Inner container scrolling fixed (`requestDisallowInterceptTouchEvent`) while dragging on a card's top or bottom bar scrolls between containers.
