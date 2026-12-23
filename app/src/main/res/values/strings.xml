@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">MultiTube</string>
+    <string name="add_instance">+ Add</string>
+    <string name="empty_title">No YouTube instances yet</string>
+    <string name="empty_subtitle">Tap "+ Add" above to create multiple YouTube players with isolated profiles.</string>
+</resources>
