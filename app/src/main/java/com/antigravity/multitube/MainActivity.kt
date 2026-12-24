@@ -3,6 +3,9 @@ package com.antigravity.multitube
 import android.Manifest
 import android.app.ActivityManager
 import android.content.BroadcastReceiver
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -23,6 +26,7 @@ import android.widget.FrameLayout
 import android.widget.ImageButton
 import android.widget.LinearLayout
 import android.widget.ProgressBar
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -52,7 +56,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var focusBar: LinearLayout
     private lateinit var tvFocusLabel: TextView
     private lateinit var btnExitFocus: TextView
-    private lateinit var instancesContainer: LinearLayout
+    private lateinit var instancesContainer: InstanceGridLayout
     private lateinit var emptyState: LinearLayout
 
     private val holders = LinkedHashMap<String, CardHolder>()
@@ -118,6 +122,15 @@ class MainActivity : AppCompatActivity() {
         bindViews()
         bindToolbarActions()
 
+        instancesContainer.headerFooterOverheadPx = dp(75)
+        instancesContainer.itemGapPx = dp(8)
+
+        val prevHandler = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            AppDiagnostics.log("CRASH", "${thread.name}: ${throwable.javaClass.simpleName}: ${throwable.message}")
+            prevHandler?.uncaughtException(thread, throwable)
+        }
+
         ContextCompat.registerReceiver(
             this,
             serviceStoppedReceiver,
@@ -127,9 +140,11 @@ class MainActivity : AppCompatActivity() {
 
         requestNotificationPermissionIfNeeded()
 
-        // Create live card holders for saved instances
+        // Create live card holders for saved instances (permanently attached once!)
         for (config in instances) {
-            holders[config.id] = createCardHolder(config)
+            val holder = createCardHolder(config)
+            holders[config.id] = holder
+            instancesContainer.addView(holder.root)
         }
 
         rebuildLayout()
@@ -145,6 +160,21 @@ class MainActivity : AppCompatActivity() {
                 chipUpdate.visibility = View.VISIBLE
             }
         }, 1500L)
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            AppDiagnostics.log("MEM", "Low memory trim level=$level")
+        }
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL) {
+            holders.values.forEach { holder ->
+                try {
+                    holder.webView?.clearCache(false)
+                } catch (_: Exception) {
+                }
+            }
+        }
     }
 
     override fun onPause() {
@@ -281,7 +311,8 @@ class MainActivity : AppCompatActivity() {
         chipSize.setOnClickListener {
             val nextHeight = when (prefs.cardHeightDp) {
                 230 -> 340
-                340 -> 480
+                340 -> 460
+                460 -> 560
                 else -> 230
             }
             prefs = prefs.copy(cardHeightDp = nextHeight)
@@ -336,7 +367,9 @@ class MainActivity : AppCompatActivity() {
                 )
                 instances.add(newConfig)
                 store.saveInstances(instances)
-                holders[newConfig.id] = createCardHolder(newConfig)
+                val newHolder = createCardHolder(newConfig)
+                holders[newConfig.id] = newHolder
+                instancesContainer.addView(newHolder.root)
                 focusedInstanceId = null
                 rebuildLayout()
                 syncForegroundService()
@@ -355,7 +388,9 @@ class MainActivity : AppCompatActivity() {
                         colorHex = InstanceStore.accentColorFor(baseIdx + offset)
                     )
                     instances.add(cfg)
-                    holders[cfg.id] = createCardHolder(cfg)
+                    val newHolder = createCardHolder(cfg)
+                    holders[cfg.id] = newHolder
+                    instancesContainer.addView(newHolder.root)
                 }
                 store.saveInstances(instances)
                 focusedInstanceId = null
@@ -474,6 +509,32 @@ class MainActivity : AppCompatActivity() {
             onHistoryChanged = { canGoBack ->
                 runOnUiThread {
                     updateBackButton(holder, canGoBack)
+                }
+            },
+            onRendererGone = { didCrash ->
+                runOnUiThread {
+                    val reason = if (didCrash) "crashed" else "stopped (low RAM)"
+                    val current = findInstance(config.id) ?: return@runOnUiThread
+                    holder.webView?.let { wv ->
+                        try {
+                            holder.webHost.removeView(wv)
+                            wv.destroy()
+                        } catch (_: Exception) {
+                        }
+                    }
+                    holder.webView = null
+                    holder.progressBar.visibility = View.GONE
+                    holder.sleepOverlay.visibility = View.VISIBLE
+                    val updated = current.copy(sleeping = true)
+                    replaceInstance(updated)
+                    updateCardHeader(holder, updated)
+                    syncForegroundService()
+                    updateStatusBar()
+                    Toast.makeText(
+                        this,
+                        "${current.name} $reason — tap Wake Up to reload.",
+                        Toast.LENGTH_LONG
+                    ).show()
                 }
             }
         )
@@ -653,6 +714,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val versionName = AppUpdater.currentVersionName(this)
+        val errCount = AppDiagnostics.count()
         val message = """
             Version: v$versionName (auto-updates via GitHub Releases)
 
@@ -662,20 +724,40 @@ class MainActivity : AppCompatActivity() {
             Vivo T3 Lite Setup (important):
             • Open App Info below → Battery → select "Unrestricted" so Funtouch OS 14 does not stop background playback.
             • On 4 GB / 6 GB RAM phones, keep 2–3 slots Awake and put extra slots to Sleep when unused.
+            • For 144p quality, tap the gear icon inside each YouTube player → Quality → 144p.
 
-            Multi-Video & Audio Tips:
+            Multi-Video, Chat & Scrolling Tips:
+            • Changing layout (List / Grid / Focus) or height keeps active videos attached without reloading.
+            • Use "Height: Chat" (560dp) or Focus mode to view live stream comments/chat easily.
             • Scroll inside any container directly; drag on a card's top or bottom bar to scroll between containers.
-            • Use each card's Back arrow to go back inside that slot, or tap the link icon to paste any YouTube video/live link.
             • Each new slot starts muted so sounds do not clash. Tap any card's speaker icon to unmute it.
-            • Use "Background: ON" to keep playback alive when switching apps or locking the screen.
 
-            Note on Google Sign-In:
-            Google restricts some logins inside embedded WebViews (Error 403: disallowed_useragent). You can paste and play any public YouTube link directly without signing in.
+            Diagnostics:
+            • Local error log entries: $errCount (no network data sent)
         """.trimIndent()
 
-        AlertDialog.Builder(this)
+        val logBtn = TextView(this).apply {
+            text = "View Local Error Log ($errCount)"
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.accent_red))
+            textSize = 13f
+            setPadding(dp(24), dp(10), dp(24), dp(6))
+        }
+        val msgView = TextView(this).apply {
+            text = message
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_primary))
+            textSize = 13f
+            setPadding(dp(24), dp(12), dp(24), dp(4))
+        }
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(msgView)
+            addView(logBtn)
+        }
+        val scroll = ScrollView(this).apply { addView(content) }
+
+        val dialog = AlertDialog.Builder(this)
             .setTitle("MultiTube Tips & Setup")
-            .setMessage(message)
+            .setView(scroll)
             .setPositiveButton("Open App Info") { _, _ ->
                 val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
                     data = Uri.fromParts("package", packageName, null)
@@ -690,133 +772,84 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             .setNegativeButton("Close", null)
+            .create()
+
+        logBtn.setOnClickListener {
+            dialog.dismiss()
+            showErrorLogDialog()
+        }
+        dialog.show()
+    }
+
+    private fun showErrorLogDialog() {
+        val logText = AppDiagnostics.dumpText()
+        val tv = TextView(this).apply {
+            text = logText
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_primary))
+            textSize = 11f
+            setPadding(dp(18), dp(12), dp(18), dp(12))
+            setTextIsSelectable(true)
+        }
+        val scroll = ScrollView(this).apply { addView(tv) }
+
+        AlertDialog.Builder(this)
+            .setTitle("Local Error Log")
+            .setView(scroll)
+            .setPositiveButton("Copy") { _, _ ->
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("MultiTube Error Log", logText))
+                Toast.makeText(this, "Copied error log", Toast.LENGTH_SHORT).show()
+            }
+            .setNeutralButton("Clear") { _, _ ->
+                AppDiagnostics.clear()
+                Toast.makeText(this, "Error log cleared", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("Close", null)
             .show()
     }
 
     private fun rebuildLayout() {
-        // Detach all card roots from their current row parents without destroying WebViews.
-        holders.values.forEach { holder ->
-            (holder.root.parent as? ViewGroup)?.removeView(holder.root)
-        }
-        instancesContainer.removeAllViews()
-
         if (instances.isEmpty()) {
             emptyState.visibility = View.VISIBLE
             focusBar.visibility = View.GONE
+            instancesContainer.focusedCard = null
+            instancesContainer.requestLayout()
             updateStatusBar()
             return
         }
         emptyState.visibility = View.GONE
 
+        val cardHeightPx = dp(
+            if (prefs.gridMode) (prefs.cardHeightDp - 40).coerceAtLeast(220) else prefs.cardHeightDp
+        )
+        instancesContainer.gridMode = prefs.gridMode
+        instancesContainer.cardHeightPx = cardHeightPx
+
         val focusedId = focusedInstanceId
-        if (focusedId != null && holders.containsKey(focusedId)) {
+        val focusedHolder = if (focusedId != null) holders[focusedId] else null
+        if (focusedHolder != null) {
             focusBar.visibility = View.VISIBLE
-            val cfg = findInstance(focusedId)
+            val cfg = findInstance(focusedId!!)
             tvFocusLabel.text = "Focused: ${cfg?.name ?: "Instance"} (others stay active)"
-
-            // Place focused card full-height on top, keep other cards hidden but attached
-            val focusedHolder = holders[focusedId]!!
-            focusedHolder.root.visibility = View.VISIBLE
-            focusedHolder.webHost.layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                getFocusedHeightPx()
-            )
-            instancesContainer.addView(
-                focusedHolder.root,
-                LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT
-                )
-            )
-            for (config in instances) {
-                if (config.id == focusedId) continue
-                val holder = holders[config.id] ?: continue
-                holder.root.visibility = View.GONE
-                instancesContainer.addView(
-                    holder.root,
-                    LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.WRAP_CONTENT
-                    )
-                )
-            }
-            updateStatusBar()
-            return
-        }
-
-        focusBar.visibility = View.GONE
-        val cardHeightPx = dp(if (prefs.gridMode) (prefs.cardHeightDp - 40).coerceAtLeast(210) else prefs.cardHeightDp)
-
-        if (prefs.gridMode) {
-            var idx = 0
-            while (idx < instances.size) {
-                val row = LinearLayout(this).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    weightSum = 2f
-                }
-                for (col in 0 until 2) {
-                    if (idx + col < instances.size) {
-                        val cfg = instances[idx + col]
-                        val holder = holders[cfg.id] ?: continue
-                        holder.root.visibility = View.VISIBLE
-                        holder.webHost.layoutParams = LinearLayout.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                            cardHeightPx
-                        )
-                        val lp = LinearLayout.LayoutParams(
-                            0,
-                            ViewGroup.LayoutParams.WRAP_CONTENT,
-                            1f
-                        ).apply {
-                            setMargins(dp(4), dp(4), dp(4), dp(4))
-                        }
-                        row.addView(holder.root, lp)
-                    } else {
-                        row.addView(
-                            View(this),
-                            LinearLayout.LayoutParams(0, 1, 1f)
-                        )
-                    }
-                }
-                instancesContainer.addView(
-                    row,
-                    LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.WRAP_CONTENT
-                    )
-                )
-                idx += 2
-            }
+            instancesContainer.focusedCardHeightPx = getFocusedHeightPx()
+            instancesContainer.focusedCard = focusedHolder.root
         } else {
-            for (cfg in instances) {
-                val holder = holders[cfg.id] ?: continue
-                holder.root.visibility = View.VISIBLE
-                holder.webHost.layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    cardHeightPx
-                )
-                val lp = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT
-                ).apply {
-                    setMargins(dp(2), dp(5), dp(2), dp(5))
-                }
-                instancesContainer.addView(holder.root, lp)
-            }
+            focusBar.visibility = View.GONE
+            instancesContainer.focusedCard = null
         }
 
+        // Only updates measured positions — zero removeView()/addView() so active WebViews keep playing!
+        instancesContainer.requestLayout()
         updateStatusBar()
     }
 
     private fun updateAllWebHostHeights() {
         if (focusedInstanceId != null) return
-        val cardHeightPx = dp(if (prefs.gridMode) (prefs.cardHeightDp - 40).coerceAtLeast(210) else prefs.cardHeightDp)
-        holders.values.forEach { holder ->
-            holder.webHost.layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                cardHeightPx
-            )
-        }
+        val cardHeightPx = dp(
+            if (prefs.gridMode) (prefs.cardHeightDp - 40).coerceAtLeast(220) else prefs.cardHeightDp
+        )
+        instancesContainer.cardHeightPx = cardHeightPx
+        instancesContainer.requestLayout()
     }
 
     private fun updateCardHeader(holder: CardHolder, config: InstanceConfig) {
@@ -854,7 +887,8 @@ class MainActivity : AppCompatActivity() {
         chipMuteAll.text = if (allMuted) "Unmute All" else "Mute All"
         chipSize.text = when (prefs.cardHeightDp) {
             230 -> "Height: Compact"
-            480 -> "Height: Tall"
+            460, 480 -> "Height: Tall"
+            560 -> "Height: Chat"
             else -> "Height: Normal"
         }
     }

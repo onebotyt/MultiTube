@@ -228,11 +228,10 @@
             android:layout_height="match_parent"
             android:fillViewport="false">
 
-            <LinearLayout
+            <com.antigravity.multitube.InstanceGridLayout
                 android:id="@+id/instancesContainer"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:orientation="vertical"
                 android:padding="8dp" />
         </ScrollView>
 

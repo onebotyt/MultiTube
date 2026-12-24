@@ -4,10 +4,14 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Bitmap
 import android.net.Uri
+import android.os.Build
 import android.view.MotionEvent
 import android.view.View
+import android.webkit.ConsoleMessage
 import android.webkit.CookieManager
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
@@ -21,8 +25,10 @@ import androidx.webkit.WebViewFeature
  * 1. Assigns an isolated WebView profile via androidx.webkit Multi-Profile API when supported.
  * 2. Keeps reporting VISIBLE to Chromium when background keep-alive is enabled so playback
  *    does not pause automatically when switching apps or locking the screen.
- * 3. Requests parent ScrollView not to steal touch gestures so inner scrolling works smoothly.
- * 4. Provides clean per-instance mute/unmute, play/pause, and history callbacks.
+ * 3. Requests parent ScrollView not to steal touch gestures so inner scrolling & chat work smoothly.
+ * 4. Enforces honest per-instance muting via capture-phase media listeners and MutationObserver
+ *    so muted slots do not leak sound on dynamic player resets.
+ * 5. Handles renderer OOM/crashes gracefully via onRenderProcessGone and logs local errors to AppDiagnostics.
  */
 @SuppressLint("SetJavaScriptEnabled", "ViewConstructor")
 class KeepAliveWebView(
@@ -32,7 +38,8 @@ class KeepAliveWebView(
     @Volatile var isInstanceMuted: Boolean,
     private val onUrlChanged: (String) -> Unit,
     private val onLoadingChanged: (Boolean) -> Unit,
-    private val onHistoryChanged: (Boolean) -> Unit
+    private val onHistoryChanged: (Boolean) -> Unit,
+    private val onRendererGone: (Boolean) -> Unit
 ) : WebView(context) {
 
     val isProfileIsolated: Boolean
@@ -56,7 +63,8 @@ class KeepAliveWebView(
                 CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
                 false
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            AppDiagnostics.log(profileName, "Profile init failed: ${e.message}")
             false
         }
     }
@@ -66,6 +74,13 @@ class KeepAliveWebView(
         isVerticalScrollBarEnabled = true
         isHorizontalScrollBarEnabled = false
         overScrollMode = View.OVER_SCROLL_ALWAYS
+        isFocusable = true
+        isFocusableInTouchMode = true
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+        }
+
         settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
@@ -93,7 +108,6 @@ class KeepAliveWebView(
             ): Boolean {
                 val uri = request?.url ?: return false
                 val scheme = uri.scheme?.lowercase() ?: return true
-                // Keep normal web links inside this instance instead of jumping out to the YouTube app.
                 return scheme != "http" && scheme != "https"
             }
 
@@ -105,6 +119,7 @@ class KeepAliveWebView(
                 }
                 onHistoryChanged(view?.canGoBack() == true)
                 injectPlaybackHelper()
+                applyMuteState(isInstanceMuted)
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
@@ -124,6 +139,36 @@ class KeepAliveWebView(
                     onUrlChanged(url)
                 }
                 onHistoryChanged(view?.canGoBack() == true)
+                applyMuteState(isInstanceMuted)
+            }
+
+            override fun onReceivedError(
+                view: WebView?,
+                request: WebResourceRequest?,
+                error: WebResourceError?
+            ) {
+                super.onReceivedError(view, request, error)
+                if (request?.isForMainFrame == true) {
+                    val desc = error?.description?.toString() ?: "Unknown error"
+                    AppDiagnostics.log(profileName, "Load error: $desc")
+                }
+            }
+
+            override fun onRenderProcessGone(
+                view: WebView?,
+                detail: RenderProcessGoneDetail?
+            ): Boolean {
+                val didCrash = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    detail?.didCrash() == true
+                } else {
+                    false
+                }
+                AppDiagnostics.log(
+                    profileName,
+                    if (didCrash) "Renderer crashed" else "Renderer killed (low memory)"
+                )
+                onRendererGone(didCrash)
+                return true
             }
         }
 
@@ -131,12 +176,26 @@ class KeepAliveWebView(
             override fun getDefaultVideoPoster(): Bitmap? {
                 return Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)
             }
+
+            override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
+                if (consoleMessage?.messageLevel() == ConsoleMessage.MessageLevel.ERROR) {
+                    val msg = consoleMessage.message()?.take(180) ?: ""
+                    if (msg.isNotBlank()) {
+                        AppDiagnostics.log(profileName, "JS error: $msg")
+                    }
+                }
+                return super.onConsoleMessage(consoleMessage)
+            }
         }
     }
 
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
         when (ev.actionMasked) {
-            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE -> {
+            MotionEvent.ACTION_DOWN -> {
+                requestFocus()
+                parent?.requestDisallowInterceptTouchEvent(true)
+            }
+            MotionEvent.ACTION_MOVE -> {
                 parent?.requestDisallowInterceptTouchEvent(true)
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
@@ -178,7 +237,10 @@ class KeepAliveWebView(
                 window.__mtMuted = ${if (muted) "true" else "false"};
                 var list = document.querySelectorAll('video, audio');
                 for (var i = 0; i < list.length; i++) {
-                    list[i].muted = window.__mtMuted;
+                    try {
+                        list[i].muted = window.__mtMuted;
+                        list[i].volume = window.__mtMuted ? 0 : 1;
+                    } catch (e) {}
                 }
             })();
         """.trimIndent()
@@ -206,7 +268,10 @@ class KeepAliveWebView(
                 var list = document.querySelectorAll('video, audio');
                 for (var i = 0; i < list.length; i++) {
                     try {
-                        list[i].muted = !!window.__mtMuted;
+                        if (window.__mtMuted) {
+                            list[i].muted = true;
+                            list[i].volume = 0;
+                        }
                         var p = list[i].play();
                         if (p && p.catch) p.catch(function(){});
                     } catch (e) {}
@@ -252,19 +317,40 @@ class KeepAliveWebView(
                 document.addEventListener('visibilitychange', stopVisEvent, true);
                 window.addEventListener('pagehide', stopVisEvent, true);
 
-                // Keep per-instance mute state enforced on dynamically inserted media tags
-                var enforceMute = function() {
+                // Strictly enforce honest mute state on every media element & dynamic reset
+                var enforceOne = function(el) {
+                    if (!el || (el.tagName !== 'VIDEO' && el.tagName !== 'AUDIO')) return;
+                    try {
+                        if (window.__mtMuted) {
+                            if (!el.muted) el.muted = true;
+                            if (el.volume !== 0) el.volume = 0;
+                        }
+                    } catch (e) {}
+                };
+                var enforceAll = function() {
                     var list = document.querySelectorAll('video, audio');
                     for (var i = 0; i < list.length; i++) {
-                        if (window.__mtMuted && !list[i].muted) {
-                            list[i].muted = true;
-                        }
+                        enforceOne(list[i]);
                     }
                 };
-                enforceMute();
-                var obs = new MutationObserver(enforceMute);
+
+                ['play', 'playing', 'loadedmetadata', 'volumechange'].forEach(function(evt) {
+                    document.addEventListener(evt, function(e) {
+                        if (window.__mtMuted) enforceOne(e.target);
+                    }, true);
+                });
+
+                enforceAll();
+                var obs = new MutationObserver(function() {
+                    if (window.__mtMuted) enforceAll();
+                });
                 if (document.documentElement) {
-                    obs.observe(document.documentElement, { childList: true, subtree: true });
+                    obs.observe(document.documentElement, {
+                        childList: true,
+                        subtree: true,
+                        attributes: true,
+                        attributeFilter: ['muted']
+                    });
                 }
             })();
         """.trimIndent()
@@ -283,11 +369,8 @@ class KeepAliveWebView(
                 "https://$trimmed"
             }
             val uri = Uri.parse(withScheme)
-            val host = uri.host?.lowercase() ?: return InstanceConfig.DEFAULT_YOUTUBE_URL
-            // Normalize desktop youtube links to mobile layout for smaller cards
-            return if (host == "www.youtube.com" || host == "youtube.com") {
-                uri.buildUpon().scheme("https").authority("m.youtube.com").build().toString()
-            } else if (withScheme.startsWith("http://", ignoreCase = true)) {
+            if (uri.host.isNullOrBlank()) return InstanceConfig.DEFAULT_YOUTUBE_URL
+            return if (withScheme.startsWith("http://", ignoreCase = true)) {
                 uri.buildUpon().scheme("https").build().toString()
             } else {
                 withScheme
