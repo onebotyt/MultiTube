@@ -154,6 +154,20 @@ class KeepAliveWebView(
                 }
             }
 
+            override fun onReceivedHttpError(
+                view: WebView?,
+                request: WebResourceRequest?,
+                errorResponse: android.webkit.WebResourceResponse?
+            ) {
+                super.onReceivedHttpError(view, request, errorResponse)
+                if (request?.isForMainFrame == true) {
+                    val code = errorResponse?.statusCode ?: 0
+                    if (code >= 400) {
+                        AppDiagnostics.log(profileName, "HTTP $code: ${request.url}")
+                    }
+                }
+            }
+
             override fun onRenderProcessGone(
                 view: WebView?,
                 detail: RenderProcessGoneDetail?
@@ -294,57 +308,66 @@ class KeepAliveWebView(
             (function() {
                 window.__mtMuted = $mutedFlag;
                 window.__mtKeepAlive = $keepAliveFlag;
-                if (window.__mtHelperInstalled) return;
-                window.__mtHelperInstalled = true;
 
-                // Keep visibilityState visible while background keep-alive is enabled
-                try {
-                    Object.defineProperty(document, 'hidden', {
-                        configurable: true,
-                        get: function() { return false; }
-                    });
-                    Object.defineProperty(document, 'visibilityState', {
-                        configurable: true,
-                        get: function() { return 'visible'; }
-                    });
-                } catch (e) {}
+                if (!window.__mtHelperInstalled) {
+                    window.__mtHelperInstalled = true;
 
-                var stopVisEvent = function(e) {
-                    if (window.__mtKeepAlive) {
-                        e.stopImmediatePropagation();
-                    }
-                };
-                document.addEventListener('visibilitychange', stopVisEvent, true);
-                window.addEventListener('pagehide', stopVisEvent, true);
-
-                // Strictly enforce honest mute state on every media element & dynamic reset
-                var enforceOne = function(el) {
-                    if (!el || (el.tagName !== 'VIDEO' && el.tagName !== 'AUDIO')) return;
+                    // Keep visibilityState visible while background keep-alive is enabled
                     try {
-                        if (window.__mtMuted) {
-                            if (!el.muted) el.muted = true;
-                            if (el.volume !== 0) el.volume = 0;
-                        }
+                        Object.defineProperty(document, 'hidden', {
+                            configurable: true,
+                            get: function() { return false; }
+                        });
+                        Object.defineProperty(document, 'visibilityState', {
+                            configurable: true,
+                            get: function() { return 'visible'; }
+                        });
                     } catch (e) {}
-                };
-                var enforceAll = function() {
-                    var list = document.querySelectorAll('video, audio');
-                    for (var i = 0; i < list.length; i++) {
-                        enforceOne(list[i]);
-                    }
-                };
 
-                ['play', 'playing', 'loadedmetadata', 'volumechange'].forEach(function(evt) {
-                    document.addEventListener(evt, function(e) {
-                        if (window.__mtMuted) enforceOne(e.target);
-                    }, true);
-                });
+                    var stopVisEvent = function(e) {
+                        if (window.__mtKeepAlive) {
+                            e.stopImmediatePropagation();
+                        }
+                    };
+                    document.addEventListener('visibilitychange', stopVisEvent, true);
+                    window.addEventListener('pagehide', stopVisEvent, true);
 
-                enforceAll();
-                var obs = new MutationObserver(function() {
-                    if (window.__mtMuted) enforceAll();
-                });
-                if (document.documentElement) {
+                    // Strictly enforce per-instance mute state on every media element
+                    window.__mtEnforceOne = function(el) {
+                        if (!el || (el.tagName !== 'VIDEO' && el.tagName !== 'AUDIO')) return;
+                        try {
+                            if (window.__mtMuted) {
+                                if (!el.muted) el.muted = true;
+                                if (el.volume !== 0) el.volume = 0;
+                            }
+                        } catch (e) {}
+                    };
+                    window.__mtEnforceAll = function() {
+                        var list = document.querySelectorAll('video, audio');
+                        for (var i = 0; i < list.length; i++) {
+                            window.__mtEnforceOne(list[i]);
+                        }
+                    };
+
+                    ['play', 'playing', 'loadedmetadata', 'volumechange'].forEach(function(evt) {
+                        document.addEventListener(evt, function(e) {
+                            if (window.__mtMuted) window.__mtEnforceOne(e.target);
+                        }, true);
+                    });
+                }
+
+                if (window.__mtEnforceAll) {
+                    window.__mtEnforceAll();
+                }
+
+                // Only mark observer installed once documentElement exists
+                if (!window.__mtObserverInstalled && document.documentElement) {
+                    window.__mtObserverInstalled = true;
+                    var obs = new MutationObserver(function() {
+                        if (window.__mtMuted && window.__mtEnforceAll) {
+                            window.__mtEnforceAll();
+                        }
+                    });
                     obs.observe(document.documentElement, {
                         childList: true,
                         subtree: true,
