@@ -16,7 +16,8 @@ object AppDiagnostics {
     private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
 
     fun log(tag: String, message: String) {
-        val line = "[${timeFmt.format(Date())}] $tag: $message"
+        val ts = synchronized(timeFmt) { timeFmt.format(Date()) }
+        val line = "[$ts] $tag: $message"
         entries.add(line)
         while (entries.size > MAX_ENTRIES) {
             entries.removeAt(0)

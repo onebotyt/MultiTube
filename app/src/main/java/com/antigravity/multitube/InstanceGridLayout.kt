@@ -1,5 +1,7 @@
 package com.antigravity.multitube
 
+import android.content.Context
+import android.util.AttributeSet
 import android.view.View
 import android.view.ViewGroup
 
@@ -9,7 +11,11 @@ import android.view.ViewGroup
  * measured coordinates via requestLayout() — never calling removeView()/addView() — so live
  * WebViews never detach or stop playing video.
  */
-class InstanceGridLayout(context: android.content.Context) : ViewGroup(context) {
+class InstanceGridLayout @JvmOverloads constructor(
+    context: Context,
+    attrs: AttributeSet? = null,
+    defStyleAttr: Int = 0
+) : ViewGroup(context, attrs, defStyleAttr) {
 
     var gridMode: Boolean = false
         set(value) {
